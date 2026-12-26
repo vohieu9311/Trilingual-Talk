@@ -1,0 +1,654 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#FAF8F5">
+<title>Trilingual Talk</title>
+<style>
+  :root {
+    --bg: #FAF8F5;
+    --ink: #2D3748;
+    --muted: #718096;
+    --line: #E8E2DA;
+    --me: #E0F2F1;
+    --me-strong: #A7DCD6;
+    --you: #FCE4EC;
+    --you-strong: #F6B8CC;
+    --app-h: 100vh;
+  }
+  @supports (height: 100dvh) { :root { --app-h: 100dvh; } }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; overflow: hidden; background: var(--bg); color: var(--ink); }
+  body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  button, input { font: inherit; color: inherit; }
+  button { cursor: pointer; border: 0; background: none; touch-action: manipulation; }
+  button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+  [hidden] { display: none !important; }
+
+  .app { display: flex; flex-direction: column; height: var(--app-h); max-width: 600px; margin: 0 auto; }
+  @media (min-width: 601px) { .app { border-inline: 1px solid var(--line); } }
+
+  header {
+    flex: none; display: flex; align-items: center; gap: 6px;
+    padding: calc(6px + env(safe-area-inset-top)) 12px 6px 16px;
+    border-bottom: 1px solid var(--line);
+  }
+  header h1 { flex: 1; font-size: 18px; }
+  .icon-btn { width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; font-size: 19px; }
+  .icon-btn:hover { background: #F0ECE6; }
+
+  /* Lịch sử hội thoại */
+  #chat {
+    flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+    padding: 12px; display: flex; flex-direction: column; gap: 12px;
+  }
+  .empty { margin: auto; text-align: center; color: var(--muted); font-size: 14px; line-height: 1.7; padding: 0 20px; }
+  .msg { max-width: 88%; padding: 10px 12px; border-radius: 16px; flex: none; overflow-wrap: anywhere; }
+  .msg.me { align-self: flex-end; background: var(--me); border-bottom-right-radius: 4px; }
+  .msg.you { align-self: flex-start; background: var(--you); border-bottom-left-radius: 4px; }
+  .original { font-size: 13px; color: var(--muted); line-height: 1.45; white-space: pre-wrap; }
+  .tr { display: flex; align-items: flex-start; gap: 8px; margin-top: 10px; }
+  .tag {
+    flex: none; font-size: 11px; font-weight: 700; background: #FFFFFFB3;
+    border-radius: 6px; padding: 2px 6px; margin-top: 3px; min-width: 27px; text-align: center;
+  }
+  .tr-text { flex: 1; font-size: 18px; font-weight: 700; line-height: 1.4; white-space: pre-wrap; }
+  .speak { flex: none; width: 34px; height: 34px; margin-top: -4px; border-radius: 50%; background: #FFFFFFB3; font-size: 15px; }
+  .speak.playing { background: #fff; box-shadow: 0 0 0 2px var(--ink); }
+  .state { margin-top: 8px; font-size: 14px; color: var(--muted); }
+  .state.error { color: #9B2C2C; }
+  .retry { margin-top: 6px; background: #fff; border-radius: 999px; padding: 6px 14px; font-size: 13px; font-weight: 600; }
+
+  /* Vùng ngón cái */
+  .dock {
+    flex: none; height: 35%; min-height: 250px;
+    display: grid; grid-template-columns: 1fr 1fr;
+    border-top: 1px solid var(--line);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .side { display: flex; flex-direction: column; align-items: center; justify-content: space-evenly; gap: 6px; padding: 8px 10px; min-width: 0; }
+  .side + .side { border-left: 1px solid var(--line); }
+  .side-title { font-size: 11px; font-weight: 700; letter-spacing: .08em; color: var(--muted); }
+  .seg { display: flex; width: 100%; max-width: 200px; background: #F0ECE6; border-radius: 999px; padding: 3px; }
+  .seg button { flex: 1; min-height: 30px; border-radius: 999px; font-size: 13px; font-weight: 700; color: var(--muted); }
+  .seg button.on { color: var(--ink); }
+  .me-side .seg button.on { background: var(--me-strong); }
+  .you-side .seg button.on { background: var(--you-strong); }
+  .mic { width: 76px; height: 76px; flex: none; border-radius: 50%; font-size: 30px; display: grid; place-items: center; user-select: none; }
+  .me-side .mic { background: var(--me-strong); --pulse: #A7DCD6; }
+  .you-side .mic { background: var(--you-strong); --pulse: #F6B8CC; }
+  .mic:active { transform: scale(.95); }
+  .mic.listening { animation: pulse 1.2s infinite; }
+  @keyframes pulse {
+    0% { box-shadow: 0 0 0 0 var(--pulse); }
+    100% { box-shadow: 0 0 0 16px transparent; }
+  }
+  .mic-status {
+    width: 100%; font-size: 12px; color: var(--muted); text-align: center;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .side form { width: 100%; }
+  .side input {
+    width: 100%; height: 44px; padding: 0 12px; font-size: 16px; /* 16px: iOS không tự phóng to */
+    border: 1px solid var(--line); border-radius: 12px; background: #fff;
+  }
+
+  /* Màn hình thấp (bàn phím ảo đang mở, điện thoại xoay ngang) */
+  .app.compact .dock { height: auto; min-height: 0; }
+  .app.compact .side { gap: 4px; padding-block: 6px; }
+  .app.compact .side-title, .app.compact .mic-status { display: none; }
+  .app.compact .mic { width: 48px; height: 48px; font-size: 20px; }
+
+  #toast {
+    position: fixed; left: 50%; top: calc(60px + env(safe-area-inset-top)); transform: translateX(-50%);
+    width: max-content; max-width: min(92vw, 560px); z-index: 5;
+    background: var(--ink); color: #fff; font-size: 14px; line-height: 1.5; padding: 10px 14px; border-radius: 12px;
+  }
+
+  dialog {
+    margin: auto; width: min(92vw, 420px); max-height: 90vh; overflow-y: auto;
+    border: 0; border-radius: 18px; padding: 20px; background: var(--bg); color: var(--ink);
+  }
+  dialog::backdrop { background: #2D374880; }
+  dialog h2 { font-size: 18px; margin-bottom: 14px; }
+  dialog label { display: block; font-size: 14px; font-weight: 600; margin-bottom: 6px; }
+  .key-row { display: flex; gap: 8px; }
+  .key-row input { flex: 1; min-width: 0; height: 44px; padding: 0 12px; font-size: 16px; border: 1px solid var(--line); border-radius: 12px; background: #fff; }
+  .btn { min-height: 44px; padding: 0 16px; border-radius: 12px; background: #F0ECE6; font-weight: 600; font-size: 14px; }
+  .btn.primary { background: var(--me-strong); }
+  dialog p { font-size: 13px; color: var(--muted); line-height: 1.6; margin-top: 10px; }
+  dialog a { color: #2B6CB0; }
+  .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+</style>
+</head>
+<body>
+
+<div class="app" id="app">
+  <header>
+    <h1>Trilingual Talk</h1>
+    <button type="button" class="icon-btn" id="clearBtn" aria-label="Xóa lịch sử chat" title="Xóa lịch sử chat">🗑️</button>
+    <button type="button" class="icon-btn" id="settingsBtn" aria-label="Cài đặt" title="Cài đặt">⚙️</button>
+  </header>
+
+  <main id="chat" aria-live="polite"></main>
+
+  <section class="dock">
+    <div class="side me-side" data-who="me">
+      <div class="side-title">TÔI</div>
+      <div class="seg" role="group" aria-label="Ngôn ngữ thu âm của tôi" data-langs="VI,EN,ID"></div>
+      <button type="button" class="mic" aria-label="Tôi nói">🎤</button>
+      <div class="mic-status">Bấm để nói</div>
+      <form><input type="text" enterkeyhint="send" autocomplete="off" placeholder="Gõ rồi Enter…" aria-label="Tôi gõ"></form>
+    </div>
+    <div class="side you-side" data-who="you">
+      <div class="side-title">ĐỐI PHƯƠNG</div>
+      <div class="seg" role="group" aria-label="Ngôn ngữ thu âm của đối phương" data-langs="ID,EN,VI"></div>
+      <button type="button" class="mic" aria-label="Đối phương nói">🎤</button>
+      <div class="mic-status">Tekan untuk bicara</div>
+      <form><input type="text" enterkeyhint="send" autocomplete="off" placeholder="Ketik, Enter…" aria-label="Đối phương gõ"></form>
+    </div>
+  </section>
+</div>
+
+<div id="toast" role="alert" hidden></div>
+
+<dialog id="settings" aria-labelledby="settingsTitle">
+  <h2 id="settingsTitle">⚙️ Cài đặt</h2>
+  <label for="keyInput">Gemini API Key</label>
+  <div class="key-row">
+    <input type="password" id="keyInput" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Dán API key vào đây">
+    <button type="button" class="btn" id="pasteBtn">📋 Dán từ bộ nhớ tạm</button>
+  </div>
+  <p>Chưa có key? <a href="https://aistudio.google.com/app/apikey" target="_blank" rel="noopener noreferrer">Lấy key tại Google AI Studio ↗</a></p>
+  <p>Key chỉ được lưu trên trình duyệt của thiết bị này và chỉ gửi tới Google. Không lưu key trên máy dùng chung.</p>
+  <div class="actions">
+    <button type="button" class="btn" id="closeBtn">Đóng</button>
+    <button type="button" class="btn primary" id="saveBtn">Lưu cài đặt</button>
+  </div>
+</dialog>
+
+<script>
+"use strict";
+
+// ---------- Cấu hình ----------
+// Danh sách xoay vòng: model nào lỗi (bất kỳ lỗi gì) thì thử ngay model tiếp theo.
+// "thinking" giảm tối đa phần "suy nghĩ" để phản hồi nhanh; mỗi đời model dùng tham số khác nhau.
+const MODELS = [
+  { name: "gemini-3.5-flash-lite", thinking: { thinkingLevel: "minimal" } },
+  { name: "gemini-3.8-flash", thinking: { thinkingLevel: "minimal" } },
+  { name: "gemini-4-hydrogen", thinking: { thinkingLevel: "minimal" } },
+  { name: "gemini-3.7-flash", thinking: { thinkingLevel: "minimal" } },
+];
+const API_BASE = "https://generativelanguage.googleapis.com/v1beta/models/";
+const SYSTEM_INSTRUCTION = 'Bạn là phiên dịch viên thông thạo Tiếng Việt, Tiếng Anh và Bahasa Indonesia. Khi nhận được một câu đầu vào, hãy tự xác định ngôn ngữ gốc của câu đó và dịch sang 2 ngôn ngữ còn lại theo văn phong giao tiếp đời thường, tự nhiên, dễ hiểu, đúng ngữ cảnh (hiểu rõ tiếng lóng Indonesia như gak, udah, lagi, sih, dong, kok, wkwk...). Trả về kết quả dưới dạng JSON chuẩn có cấu trúc: {"source_lang": "...", "translations": [{"lang": "...", "text": "..."}, {"lang": "...", "text": "..."}]}. Tuyệt đối không giải thích thêm ngoài JSON.';
+
+const LANGS = { VI: "vi-VN", EN: "en-US", ID: "id-ID" };
+const LANG_NAMES = { VI: "Tiếng Việt", EN: "Tiếng Anh", ID: "Bahasa Indonesia" };
+const KEY_STORE = "tt_api_key", HISTORY_STORE = "tt_history", LANG_STORE = "tt_lang_";
+const MAX_HISTORY = 100, TIMEOUT_MS = 8000; // thời gian chờ tối đa cho MỖI model
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const app = $("#app"), chat = $("#chat"), dialog = $("#settings"), keyInput = $("#keyInput");
+
+// localStorage có thể bị chặn (chế độ riêng tư) -> không để app bị sập
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); return true; } catch { return false; } },
+};
+
+let memoryKey = "";
+const getKey = () => store.get(KEY_STORE) || memoryKey;
+let modelIndex = 0; // model trả lời thành công gần nhất
+let messages = loadHistory();
+
+// ---------- Thông báo ----------
+let toastTimer;
+function toast(text, ms = 5000) {
+  const el = $("#toast");
+  el.textContent = text;
+  // Đặt vào trong popup khi popup đang mở để không bị che
+  (dialog.open ? dialog : document.body).appendChild(el);
+  el.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.hidden = true; }, ms);
+}
+
+// ---------- Lịch sử & hiển thị ----------
+function loadHistory() {
+  try {
+    const data = JSON.parse(store.get(HISTORY_STORE) || "[]");
+    return Array.isArray(data) ? data.filter(m => m && m.text && Array.isArray(m.translations)) : [];
+  } catch { return []; }
+}
+
+function saveHistory() {
+  const done = messages.filter(m => m.translations).slice(-MAX_HISTORY)
+    .map(({ who, text, source, translations }) => ({ who, text, source, translations }));
+  store.set(HISTORY_STORE, JSON.stringify(done));
+}
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function fillBubble(msg) {
+  const node = msg.node;
+  node.textContent = "";
+  node.appendChild(el("div", "original", msg.text));
+
+  if (msg.translations) {
+    for (const t of msg.translations) {
+      const row = el("div", "tr");
+      const text = el("div", "tr-text", t.text);
+      text.lang = LANGS[t.lang];
+      const btn = el("button", "speak", "🔊");
+      btn.type = "button";
+      btn.setAttribute("aria-label", "Nghe phát âm " + LANG_NAMES[t.lang]);
+      btn.onclick = () => speak(t.text, t.lang, btn);
+      row.append(el("span", "tag", t.lang), text, btn);
+      node.appendChild(row);
+    }
+  } else if (msg.error) {
+    node.appendChild(el("div", "state error", "⚠️ " + msg.error));
+    const retry = el("button", "retry", "↻ Thử lại");
+    retry.type = "button";
+    retry.onclick = () => translate(msg);
+    node.appendChild(retry);
+  } else {
+    node.appendChild(el("div", "state", "Đang dịch…"));
+  }
+}
+
+function addBubble(msg) {
+  $(".empty", chat)?.remove();
+  msg.node = el("article", "msg " + msg.who);
+  fillBubble(msg);
+  chat.appendChild(msg.node);
+  scrollToEnd();
+}
+
+function renderAll() {
+  chat.textContent = "";
+  if (!messages.length) {
+    chat.appendChild(el("div", "empty", "👋 Bấm micro hoặc gõ một câu để bắt đầu.\nBản dịch sang 2 ngôn ngữ còn lại sẽ hiện ở đây."));
+    chat.firstChild.style.whiteSpace = "pre-line";
+    return;
+  }
+  messages.forEach(addBubble);
+}
+
+const scrollToEnd = () => { chat.scrollTop = chat.scrollHeight; };
+
+// ---------- Gemini ----------
+function send(who, text, spokenLang) {
+  text = text.trim();
+  if (!text) return false;
+  if (!getKey()) {
+    openSettings();
+    toast("Bạn cần nhập Gemini API Key trước khi dịch.");
+    return false;
+  }
+  const msg = { who, text, spokenLang };
+  messages.push(msg);
+  addBubble(msg);
+  translate(msg);
+  return true;
+}
+
+function buildPrompt(msg) {
+  // Chỉ lấy 2 tin nhắn ngay trước làm ngữ cảnh
+  const context = messages.slice(0, messages.indexOf(msg)).slice(-2)
+    .map(m => `- ${m.who === "me" ? "Tôi" : "Đối phương"}: ${m.text}`).join("\n");
+  let prompt = "";
+  if (context) prompt += "Ngữ cảnh hội thoại trước đó (chỉ để hiểu, KHÔNG dịch):\n" + context + "\n\n";
+  if (msg.spokenLang) prompt += `Gợi ý: câu dưới đây được nhận dạng giọng nói bằng ${LANG_NAMES[msg.spokenLang]}.\n`;
+  return prompt + "Câu cần dịch:\n" + msg.text;
+}
+
+// Gọi một model, trả về bản dịch đã kiểm tra; mọi sự cố đều ném lỗi
+async function requestModel(model, prompt) {
+  const codes = Object.keys(LANGS);
+  const generationConfig = {
+    responseMimeType: "application/json",
+    responseSchema: {
+      type: "OBJECT",
+      properties: {
+        source_lang: { type: "STRING", enum: codes },
+        translations: {
+          type: "ARRAY",
+          items: {
+            type: "OBJECT",
+            properties: { lang: { type: "STRING", enum: codes }, text: { type: "STRING" } },
+            required: ["lang", "text"],
+          },
+        },
+      },
+      required: ["source_lang", "translations"],
+    },
+  };
+  if (model.thinking) generationConfig.thinkingConfig = model.thinking;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  try {
+    for (;;) {
+      const res = await fetch(API_BASE + model.name + ":generateContent", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": getKey() },
+        signal: controller.signal,
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: SYSTEM_INSTRUCTION }] },
+          contents: [{ role: "user", parts: [{ text: prompt }] }],
+          generationConfig,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) return parseResult(data);
+
+      const detail = data.error?.message || "";
+      // Model không nhận tham số "thinking": gọi lại chính model đó, bỏ tham số
+      if (res.status === 400 && /thinking/i.test(detail) && generationConfig.thinkingConfig) {
+        delete generationConfig.thinkingConfig;
+        model.thinking = null;
+        continue;
+      }
+      throw Object.assign(new Error(apiError(res.status, detail)), { status: res.status });
+    }
+  } catch (err) {
+    if (err.name === "AbortError") throw new Error("Quá thời gian chờ. Kiểm tra mạng rồi thử lại.");
+    if (err instanceof TypeError) throw new Error("Không kết nối được tới Gemini. Kiểm tra Internet.");
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Thử lần lượt từng model (mỗi model một lần), bắt đầu từ model thành công gần nhất
+async function translateWithFallback(prompt) {
+  const start = modelIndex;
+  let bestError;
+  for (let i = 0; i < MODELS.length; i++) {
+    const index = (start + i) % MODELS.length;
+    try {
+      const result = await requestModel(MODELS[index], prompt);
+      modelIndex = index;
+      return result;
+    } catch (err) {
+      console.warn(MODELS[index].name, err.message);
+      // Ưu tiên báo lỗi có ích hơn "model không còn" (404)
+      if (!bestError || bestError.status === 404) bestError = err;
+    }
+  }
+  throw bestError;
+}
+
+function apiError(status, detail) {
+  if (status === 401 || status === 403 || /api.?key/i.test(detail))
+    return "API Key không hợp lệ hoặc không có quyền. Mở ⚙️ để kiểm tra lại.";
+  if (status === 429) return "Đã hết hạn mức gọi API. Đợi một lát rồi thử lại.";
+  if (status === 404) return "Model Gemini không còn khả dụng.";
+  if (status >= 500) return "Máy chủ Gemini đang bận. Thử lại sau.";
+  return `Lỗi ${status}: ${detail || "không rõ nguyên nhân"}`;
+}
+
+function normalizeLang(value) {
+  const v = String(value || "").trim().toLowerCase();
+  if (/^vi|việt/.test(v)) return "VI";
+  if (/^en|anh/.test(v)) return "EN";
+  if (/^(id|in\b)|indo|bahasa/.test(v)) return "ID";
+  return null;
+}
+
+function parseResult(data) {
+  const raw = (data.candidates?.[0]?.content?.parts || [])
+    .filter(p => !p.thought).map(p => p.text || "").join("");
+  // Bỏ khung markdown ```json ... ``` và chữ thừa quanh JSON
+  const cleaned = raw.replace(/```(?:json)?/gi, "").trim();
+  let json;
+  try {
+    json = JSON.parse(cleaned.slice(cleaned.indexOf("{"), cleaned.lastIndexOf("}") + 1));
+  } catch {
+    throw new Error("Gemini trả về dữ liệu không đọc được. Hãy thử lại.");
+  }
+  const source = normalizeLang(json?.source_lang);
+  const seen = new Set([source]);
+  const translations = [];
+  for (const t of Array.isArray(json?.translations) ? json.translations : []) {
+    const lang = normalizeLang(t?.lang);
+    if (lang && !seen.has(lang) && typeof t.text === "string" && t.text.trim()) {
+      seen.add(lang);
+      translations.push({ lang, text: t.text.trim() });
+    }
+  }
+  if (!source || translations.length < 2) throw new Error("Bản dịch bị thiếu. Hãy thử lại.");
+  return { source, translations };
+}
+
+async function translate(msg) {
+  msg.error = null;
+  fillBubble(msg);
+  try {
+    Object.assign(msg, await translateWithFallback(buildPrompt(msg)));
+  } catch (err) {
+    msg.error = err.message;
+  }
+  if (!messages.includes(msg)) return; // lịch sử đã bị xóa trong lúc chờ
+  const nearEnd = chat.scrollHeight - chat.scrollTop - chat.clientHeight < 120;
+  fillBubble(msg);
+  if (nearEnd) scrollToEnd();
+  saveHistory();
+}
+
+// ---------- Phát âm ----------
+const synth = window.speechSynthesis;
+let voices = [];
+if (synth) {
+  const loadVoices = () => { voices = synth.getVoices(); };
+  loadVoices();
+  synth.addEventListener?.("voiceschanged", loadVoices);
+}
+
+function speak(text, lang, btn) {
+  if (!synth || !window.SpeechSynthesisUtterance) {
+    toast("Trình duyệt này không hỗ trợ đọc văn bản. Hãy dùng Chrome, Edge hoặc Safari.");
+    return;
+  }
+  stopListening(true); // tránh micro thu lại tiếng loa
+  synth.cancel();
+  const utter = new SpeechSynthesisUtterance(text);
+  utter.lang = LANGS[lang];
+  // Một số máy Android dùng mã cũ "in-ID" hoặc dấu "_"
+  const prefixes = lang === "ID" ? ["id", "in"] : [lang.toLowerCase()];
+  const matches = voices.filter(v => prefixes.includes(v.lang.toLowerCase().split(/[-_]/)[0]));
+  const exact = matches.find(v => v.lang.replace("_", "-") === LANGS[lang]);
+  if (exact || matches[0]) utter.voice = exact || matches[0];
+  else if (voices.length) toast(`Máy chưa cài giọng đọc ${LANG_NAMES[lang]}. Hãy tải thêm trong cài đặt giọng nói của thiết bị.`);
+  utter.onstart = () => btn.classList.add("playing");
+  utter.onend = utter.onerror = () => btn.classList.remove("playing");
+  synth.speak(utter);
+}
+
+// ---------- Nhận dạng giọng nói ----------
+const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+let session = null; // chỉ một micro hoạt động tại một thời điểm
+
+const MIC_ERRORS = {
+  "not-allowed": "Chưa được cấp quyền Micro. Bấm biểu tượng ổ khóa cạnh thanh địa chỉ → cho phép Micro, rồi thử lại.",
+  "service-not-allowed": "Dịch vụ nhận dạng giọng nói bị chặn. Trên iPhone, hãy bật Siri và Đọc chính tả, và mở bằng Safari.",
+  "audio-capture": "Không tìm thấy micro trên thiết bị.",
+  "network": "Nhận dạng giọng nói cần Internet. Kiểm tra mạng rồi thử lại.",
+  "no-speech": "Không nghe thấy gì. Bấm micro và nói lại.",
+  "language-not-supported": "Thiết bị chưa hỗ trợ nhận dạng ngôn ngữ này.",
+};
+
+function stopListening(discard) {
+  if (!session) return;
+  if (discard) { session.discard = true; session.rec.abort(); }
+  else session.rec.stop(); // bấm lại: kết thúc và gửi phần đã nghe được
+}
+
+function toggleMic(side) {
+  if (!Recognition) {
+    toast("Trình duyệt này không hỗ trợ nhận dạng giọng nói. Hãy dùng Chrome (Android/máy tính) hoặc Safari (iPhone), hoặc gõ vào ô bên dưới.", 7000);
+    return;
+  }
+  if (session) {
+    const same = session.side === side;
+    stopListening(!same);
+    if (same) return;
+  }
+  synth?.cancel();
+
+  const who = side.dataset.who;
+  const lang = side.dataset.lang;
+  const mic = $(".mic", side), status = $(".mic-status", side);
+  const idleText = status.textContent;
+  const rec = new Recognition();
+  rec.lang = LANGS[lang];
+  rec.interimResults = true;
+  rec.continuous = false; // tự dừng khi ngừng nói
+
+  const current = { rec, side, discard: false };
+  let heard = "";
+
+  const reset = () => {
+    mic.classList.remove("listening");
+    mic.textContent = "🎤";
+    status.textContent = idleText;
+    if (session === current) session = null;
+  };
+
+  rec.onresult = e => {
+    heard = Array.from(e.results, r => r[0].transcript).join("");
+    if (!current.discard) status.textContent = heard;
+  };
+  rec.onerror = e => {
+    if (e.error === "aborted") return;
+    current.discard = true;
+    toast(MIC_ERRORS[e.error] || "Lỗi micro: " + e.error, 7000);
+  };
+  rec.onend = () => {
+    // Nếu micro khác đã được bật, reset() không đụng tới phiên mới
+    reset();
+    if (!current.discard && heard.trim()) send(who, heard, lang);
+  };
+
+  try {
+    session = current;
+    rec.start();
+    mic.classList.add("listening");
+    mic.textContent = "⏹️";
+    status.textContent = "Đang nghe...";
+  } catch {
+    reset();
+    toast("Không bật được micro. Hãy thử lại.");
+  }
+}
+
+// ---------- Vùng thao tác ----------
+document.querySelectorAll(".side").forEach(side => {
+  const who = side.dataset.who;
+  const seg = $(".seg", side);
+  const options = seg.dataset.langs.split(",");
+
+  const select = lang => {
+    side.dataset.lang = lang;
+    store.set(LANG_STORE + who, lang);
+    for (const b of seg.children) {
+      const on = b.textContent === lang;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-pressed", on);
+    }
+  };
+
+  for (const lang of options) {
+    const b = el("button", "", lang);
+    b.type = "button";
+    b.onclick = () => { if (session?.side === side) stopListening(true); select(lang); };
+    seg.appendChild(b);
+  }
+  const saved = store.get(LANG_STORE + who);
+  select(options.includes(saved) ? saved : options[0]);
+
+  $(".mic", side).onclick = () => toggleMic(side);
+
+  const input = $("input", side);
+  // Đang gõ Telex/VNI thì Enter chỉ chốt chữ, chưa gửi
+  input.addEventListener("keydown", e => { if (e.key === "Enter" && e.isComposing) e.preventDefault(); });
+  $("form", side).addEventListener("submit", e => {
+    e.preventDefault();
+    if (send(who, input.value)) input.value = "";
+  });
+});
+
+// ---------- Cài đặt ----------
+function openSettings() {
+  if (dialog.open) return;
+  stopListening(true);
+  keyInput.value = getKey();
+  dialog.showModal();
+}
+
+$("#settingsBtn").onclick = openSettings;
+$("#closeBtn").onclick = () => dialog.close();
+
+$("#pasteBtn").onclick = async () => {
+  try {
+    const text = (await navigator.clipboard.readText()).trim();
+    if (!text) return toast("Bộ nhớ tạm đang trống.");
+    keyInput.value = text;
+    toast("Đã dán. Bấm “Lưu cài đặt”.", 2500);
+  } catch {
+    keyInput.focus();
+    toast("Trình duyệt không cho đọc bộ nhớ tạm. Hãy nhấn giữ vào ô nhập rồi chọn “Dán”.");
+  }
+};
+
+$("#saveBtn").onclick = () => {
+  const key = keyInput.value.trim();
+  if (!key) return toast("Vui lòng nhập API Key.");
+  if (/[^\x21-\x7E]/.test(key)) return toast("API Key chứa ký tự lạ hoặc khoảng trắng. Hãy sao chép lại.");
+  memoryKey = key;
+  modelIndex = 0;
+  const saved = store.set(KEY_STORE, key);
+  dialog.close();
+  toast(saved ? "Đã lưu cài đặt." : "Trình duyệt chặn lưu trữ: key chỉ dùng được cho đến khi đóng trang.");
+};
+
+keyInput.addEventListener("keydown", e => { if (e.key === "Enter") $("#saveBtn").click(); });
+dialog.addEventListener("close", () => { document.body.appendChild($("#toast")); });
+
+$("#clearBtn").onclick = () => {
+  if (!messages.length || !confirm("Xóa toàn bộ lịch sử chat?")) return;
+  synth?.cancel();
+  stopListening(true);
+  messages = [];
+  saveHistory();
+  renderAll();
+};
+
+// ---------- Khởi động ----------
+// Giữ bố cục vừa vặn khi bàn phím ảo bật lên
+function fitViewport() {
+  const vv = window.visualViewport;
+  if (vv && vv.scale > 1.01) return; // người dùng đang phóng to bằng 2 ngón
+  const height = vv ? vv.height : window.innerHeight;
+  app.style.height = height + "px";
+  app.classList.toggle("compact", height < 540);
+  window.scrollTo(0, 0);
+  scrollToEnd();
+}
+window.visualViewport?.addEventListener("resize", fitViewport);
+window.addEventListener("resize", fitViewport);
+
+renderAll();
+fitViewport();
+if (!getKey()) openSettings();
+</script>
+</body>
+</html>
