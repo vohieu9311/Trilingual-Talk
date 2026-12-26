@@ -64,6 +64,12 @@
   .tr-text { flex: 1; font-size: 18px; font-weight: 700; line-height: 1.4; white-space: pre-wrap; }
   .speak { flex: none; width: 34px; height: 34px; margin-top: -4px; border-radius: 50%; background: #FFFFFFB3; font-size: 15px; }
   .speak.playing { background: #fff; box-shadow: 0 0 0 2px var(--ink); }
+  .speak.loading { font-size: 0; position: relative; }
+  .speak.loading::after {
+    content: ""; position: absolute; inset: 8px; border-radius: 50%;
+    border: 2.5px solid #2D374833; border-top-color: var(--ink); animation: spin .8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
   .state { margin-top: 8px; font-size: 14px; color: var(--muted); }
   .state.error { color: #9B2C2C; }
   .retry { margin-top: 6px; background: #fff; border-radius: 999px; padding: 6px 14px; font-size: 13px; font-weight: 600; }
@@ -452,33 +458,161 @@ async function translate(msg) {
   saveHistory();
 }
 
-// ---------- Phát âm ----------
-const synth = window.speechSynthesis;
-let voices = [];
-if (synth) {
-  const loadVoices = () => { voices = synth.getVoices(); };
-  loadVoices();
-  synth.addEventListener?.("voiceschanged", loadVoices);
+// ---------- Phát âm bằng giọng AI của Gemini ----------
+// Cần model TTS: các model Flash thường chỉ trả về chữ. Model lỗi thì thử model tiếp theo.
+// textOnly: model đọc to TẤT CẢ những gì được gửi, nên chỉ gửi đúng câu cần đọc.
+const TTS_MODELS = [
+  { name: "gemini-3.8-flash-tts", textOnly: true },
+  { name: "gemini-3.8-flash-lite-tts", textOnly: true },
+  { name: "gemini-3.1-flash-tts-preview" },
+  { name: "gemini-2.5-flash-preview-tts" },
+];
+const TTS_VOICE = "Aoede"; // đổi thành "Puck" nếu muốn giọng khác
+const TTS_PROMPT = "Hãy đọc to và truyền cảm nguyên văn câu sau bằng đúng ngôn ngữ bản xứ của nó, tuyệt đối không thêm bớt từ nào: ";
+const TTS_TIMEOUT_MS = 20000, MAX_AUDIO_CACHE = 60;
+
+const AudioCtx = window.AudioContext || window.webkitAudioContext;
+let audioCtx = null;
+let ttsIndex = 0;
+const audioCache = new Map(); // câu -> Promise<AudioBuffer>, chỉ giữ trong phiên này
+let playing = null; // { btn, source } của câu đang tải hoặc đang phát
+
+function stopAudio() {
+  if (!playing) return;
+  const { btn, source } = playing;
+  playing = null;
+  btn.classList.remove("loading", "playing");
+  btn.removeAttribute("aria-busy");
+  try { source?.stop(); } catch { /* đã dừng */ }
 }
 
-function speak(text, lang, btn) {
-  if (!synth || !window.SpeechSynthesisUtterance) {
-    toast("Trình duyệt này không hỗ trợ đọc văn bản. Hãy dùng Chrome, Edge hoặc Safari.");
-    return;
+function base64ToBytes(base64) {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+async function decodeAudio(data, mimeType) {
+  const bytes = base64ToBytes(data);
+  const header = String.fromCharCode(...bytes.subarray(0, 4));
+  // PCM thô (audio/L16 hoặc audio/pcm): 16-bit little-endian, mono
+  if (header !== "RIFF" && /pcm|l16/i.test(mimeType)) {
+    const rate = Number(/rate=(\d+)/i.exec(mimeType)?.[1]) || 24000;
+    const view = new DataView(bytes.buffer);
+    const length = Math.floor(bytes.length / 2);
+    const buffer = audioCtx.createBuffer(1, length, rate);
+    const channel = buffer.getChannelData(0);
+    for (let i = 0; i < length; i++) channel[i] = view.getInt16(i * 2, true) / 32768;
+    return buffer;
   }
+  // WAV, MP3, OGG...: để trình duyệt tự giải mã
+  return new Promise((resolve, reject) => audioCtx.decodeAudioData(bytes.buffer, resolve, reject));
+}
+
+async function requestSpeech(model, text) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), TTS_TIMEOUT_MS);
+  try {
+    const res = await fetch(API_BASE + model.name + ":generateContent", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": getKey() },
+      signal: controller.signal,
+      body: JSON.stringify({
+        contents: [{ role: "user", parts: [{ text: model.textOnly ? text : TTS_PROMPT + text }] }],
+        generationConfig: {
+          responseModalities: ["AUDIO"],
+          speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: TTS_VOICE } } },
+        },
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw Object.assign(new Error(apiError(res.status, data.error?.message || "")), { status: res.status });
+
+    const parts = (data.candidates?.[0]?.content?.parts || []).map(p => p.inlineData).filter(d => d?.data);
+    if (!parts.length) throw new Error("Gemini không trả về âm thanh.");
+    const buffers = [];
+    for (const part of parts) buffers.push(await decodeAudio(part.data, part.mimeType || ""));
+    return joinBuffers(buffers);
+  } catch (err) {
+    if (err.name === "AbortError") throw new Error("Tạo giọng đọc quá lâu. Hãy thử lại.");
+    if (err instanceof TypeError) throw new Error("Không kết nối được tới Gemini. Kiểm tra Internet.");
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Âm thanh có thể được chia thành nhiều phần
+function joinBuffers(buffers) {
+  if (buffers.length === 1) return buffers[0];
+  const total = buffers.reduce((sum, b) => sum + b.length, 0);
+  const joined = audioCtx.createBuffer(1, total, buffers[0].sampleRate);
+  let offset = 0;
+  for (const b of buffers) { joined.getChannelData(0).set(b.getChannelData(0), offset); offset += b.length; }
+  return joined;
+}
+
+async function generateSpeech(text) {
+  const start = ttsIndex;
+  let bestError;
+  for (let i = 0; i < TTS_MODELS.length; i++) {
+    const index = (start + i) % TTS_MODELS.length;
+    try {
+      const buffer = await requestSpeech(TTS_MODELS[index], text);
+      ttsIndex = index;
+      return buffer;
+    } catch (err) {
+      console.warn(TTS_MODELS[index].name, err.message);
+      if (!bestError || bestError.status === 404) bestError = err;
+    }
+  }
+  throw bestError;
+}
+
+function getSpeech(text, lang) {
+  const key = lang + "|" + text;
+  let entry = audioCache.get(key);
+  if (!entry) {
+    entry = generateSpeech(text);
+    audioCache.set(key, entry);
+    entry.catch(() => audioCache.delete(key)); // lỗi thì lần sau gọi lại
+    if (audioCache.size > MAX_AUDIO_CACHE) audioCache.delete(audioCache.keys().next().value);
+  }
+  return entry;
+}
+
+async function speak(text, lang, btn) {
+  if (!AudioCtx) return toast("Trình duyệt này không hỗ trợ phát âm thanh.");
+  const again = playing?.btn === btn;
+  stopAudio();
+  if (again) return; // bấm lần nữa = dừng
+  if (!getKey()) return openSettings();
   stopListening(true); // tránh micro thu lại tiếng loa
-  synth.cancel();
-  const utter = new SpeechSynthesisUtterance(text);
-  utter.lang = LANGS[lang];
-  // Một số máy Android dùng mã cũ "in-ID" hoặc dấu "_"
-  const prefixes = lang === "ID" ? ["id", "in"] : [lang.toLowerCase()];
-  const matches = voices.filter(v => prefixes.includes(v.lang.toLowerCase().split(/[-_]/)[0]));
-  const exact = matches.find(v => v.lang.replace("_", "-") === LANGS[lang]);
-  if (exact || matches[0]) utter.voice = exact || matches[0];
-  else if (voices.length) toast(`Máy chưa cài giọng đọc ${LANG_NAMES[lang]}. Hãy tải thêm trong cài đặt giọng nói của thiết bị.`);
-  utter.onstart = () => btn.classList.add("playing");
-  utter.onend = utter.onerror = () => btn.classList.remove("playing");
-  synth.speak(utter);
+
+  // Phải mở khóa âm thanh ngay trong lúc bấm, nếu không điện thoại sẽ chặn phát
+  audioCtx ||= new AudioCtx();
+  if (audioCtx.state !== "running") audioCtx.resume();
+
+  const current = playing = { btn, source: null };
+  btn.classList.add("loading");
+  btn.setAttribute("aria-busy", "true");
+  try {
+    const buffer = await getSpeech(text, lang);
+    if (playing !== current) return; // đã bấm câu khác trong lúc chờ
+    btn.classList.remove("loading");
+    btn.removeAttribute("aria-busy");
+    btn.classList.add("playing");
+    current.source = audioCtx.createBufferSource();
+    current.source.buffer = buffer;
+    current.source.connect(audioCtx.destination);
+    current.source.onended = () => { if (playing === current) stopAudio(); };
+    current.source.start();
+  } catch (err) {
+    if (playing !== current) return;
+    stopAudio();
+    toast("🔇 " + err.message);
+  }
 }
 
 // ---------- Nhận dạng giọng nói ----------
@@ -510,7 +644,7 @@ function toggleMic(side) {
     stopListening(!same);
     if (same) return;
   }
-  synth?.cancel();
+  stopAudio();
 
   const who = side.dataset.who;
   const lang = side.dataset.lang;
@@ -633,7 +767,8 @@ dialog.addEventListener("close", () => { document.body.appendChild($("#toast"));
 
 $("#clearBtn").onclick = () => {
   if (!messages.length || !confirm("Xóa toàn bộ lịch sử chat?")) return;
-  synth?.cancel();
+  stopAudio();
+  audioCache.clear();
   stopListening(true);
   messages = [];
   saveHistory();
