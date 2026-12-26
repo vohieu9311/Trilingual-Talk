@@ -5,6 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#FAF8F5">
 <title>Trilingual Talk</title>
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Trilingual">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns=%27http://www.w3.org/2000/svg%27%20viewBox=%270%200%20512%20512%27%20width=%27512%27%20height=%27512%27%3E%3Crect%20width=%27512%27%20height=%27512%27%20fill=%27%23E0F2F1%27/%3E%3Cpath%20d=%27M134%20108h160a40%2040%200%200%201%2040%2040v92a40%2040%200%200%201-40%2040h-96l-60%2046v-46h-4a40%2040%200%200%201-40-40v-92a40%2040%200%200%201%2040-40z%27%20fill=%27%234DB6AC%27/%3E%3Cpath%20d=%27M172%20244l42-100%2042%20100M188%20212h52%27%20fill=%27none%27%20stroke=%27%23fff%27%20stroke-width=%2719%27%20stroke-linecap=%27round%27%20stroke-linejoin=%27round%27/%3E%3Cpath%20d=%27M258%20224h120a40%2040%200%200%201%2040%2040v76a40%2040%200%200%201-40%2040h-4v40l-54-40h-62a40%2040%200%200%201-40-40v-76a40%2040%200%200%201%2040-40z%27%20fill=%27%23fff%27%20stroke=%27%23E0F2F1%27%20stroke-width=%2712%27/%3E%3Cpath%20d=%27M270%20282h94l-22-22M366%20322h-94l22%2022%27%20fill=%27none%27%20stroke=%27%2300796B%27%20stroke-width=%2717%27%20stroke-linecap=%27round%27%20stroke-linejoin=%27round%27/%3E%3C/svg%3E">
+<link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg%20xmlns=%27http://www.w3.org/2000/svg%27%20viewBox=%270%200%20512%20512%27%20width=%27512%27%20height=%27512%27%3E%3Crect%20width=%27512%27%20height=%27512%27%20fill=%27%23E0F2F1%27/%3E%3Cpath%20d=%27M134%20108h160a40%2040%200%200%201%2040%2040v92a40%2040%200%200%201-40%2040h-96l-60%2046v-46h-4a40%2040%200%200%201-40-40v-92a40%2040%200%200%201%2040-40z%27%20fill=%27%234DB6AC%27/%3E%3Cpath%20d=%27M172%20244l42-100%2042%20100M188%20212h52%27%20fill=%27none%27%20stroke=%27%23fff%27%20stroke-width=%2719%27%20stroke-linecap=%27round%27%20stroke-linejoin=%27round%27/%3E%3Cpath%20d=%27M258%20224h120a40%2040%200%200%201%2040%2040v76a40%2040%200%200%201-40%2040h-4v40l-54-40h-62a40%2040%200%200%201-40-40v-76a40%2040%200%200%201%2040-40z%27%20fill=%27%23fff%27%20stroke=%27%23E0F2F1%27%20stroke-width=%2712%27/%3E%3Cpath%20d=%27M270%20282h94l-22-22M366%20322h-94l22%2022%27%20fill=%27none%27%20stroke=%27%2300796B%27%20stroke-width=%2717%27%20stroke-linecap=%27round%27%20stroke-linejoin=%27round%27/%3E%3C/svg%3E">
 <style>
   :root {
     --bg: #FAF8F5;
@@ -35,9 +40,11 @@
     padding: calc(6px + env(safe-area-inset-top)) 12px 6px 16px;
     border-bottom: 1px solid var(--line);
   }
-  header h1 { flex: 1; font-size: 18px; }
+  @media (max-width: 420px) { .install-btn .wide { display: none; } }
+  header h1 { flex: 1; min-width: 0; font-size: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .icon-btn { width: 40px; height: 40px; border-radius: 50%; display: grid; place-items: center; font-size: 19px; }
   .icon-btn:hover { background: #F0ECE6; }
+  .install-btn { min-height: 36px; padding: 0 12px; border-radius: 999px; background: var(--me-strong); font-size: 13px; font-weight: 700; white-space: nowrap; }
 
   /* Lịch sử hội thoại */
   #chat {
@@ -128,6 +135,7 @@
 <div class="app" id="app">
   <header>
     <h1>Trilingual Talk</h1>
+    <button type="button" class="install-btn" id="installBtn" aria-label="Cài đặt ứng dụng" hidden>📲 Cài đặt<span class="wide"> ứng dụng</span></button>
     <button type="button" class="icon-btn" id="clearBtn" aria-label="Xóa lịch sử chat" title="Xóa lịch sử chat">🗑️</button>
     <button type="button" class="icon-btn" id="settingsBtn" aria-label="Cài đặt" title="Cài đặt">⚙️</button>
   </header>
@@ -631,6 +639,93 @@ $("#clearBtn").onclick = () => {
   saveHistory();
   renderAll();
 };
+
+// ---------- PWA ----------
+const installBtn = $("#installBtn");
+const isStandalone = matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent);
+let installPrompt = null;
+
+// Chuyển icon SVG thành PNG (iOS không nhận SVG làm icon màn hình chính)
+function renderPng(img, size) {
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = size;
+  canvas.getContext("2d").drawImage(img, 0, 0, size, size);
+  return canvas.toDataURL("image/png");
+}
+
+async function setupManifest() {
+  const svgIcon = $('link[rel="icon"]').href;
+  const icons = [{ src: svgIcon, sizes: "any", type: "image/svg+xml", purpose: "any" }];
+  try {
+    const img = new Image();
+    img.src = svgIcon;
+    await img.decode();
+    $('link[rel="apple-touch-icon"]').href = renderPng(img, 180);
+    for (const size of [192, 512]) {
+      const src = renderPng(img, size);
+      for (const purpose of ["any", "maskable"]) icons.push({ src, sizes: `${size}x${size}`, type: "image/png", purpose });
+    }
+  } catch { /* vẫn còn icon SVG */ }
+
+  if (!/^https?:$/.test(location.protocol)) return; // mở từ file thì không cài đặt được
+  // Manifest nằm trong data URI nên mọi đường dẫn phải là tuyệt đối
+  const pageUrl = location.origin + location.pathname;
+  const manifest = {
+    id: pageUrl,
+    name: "Trilingual Talk",
+    short_name: "Trilingual",
+    lang: "vi",
+    start_url: pageUrl,
+    scope: new URL("./", pageUrl).href,
+    display: "standalone",
+    background_color: "#FAF8F5",
+    theme_color: "#FAF8F5",
+    icons,
+  };
+  const link = document.createElement("link");
+  link.rel = "manifest";
+  link.href = "data:application/manifest+json," + encodeURIComponent(JSON.stringify(manifest));
+  document.head.appendChild(link);
+}
+
+async function registerServiceWorker() {
+  if (!("serviceWorker" in navigator) || !window.isSecureContext) return;
+  const code = `self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", e => e.waitUntil(self.clients.claim()));
+self.addEventListener("fetch", () => {});`;
+  const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+  try {
+    await navigator.serviceWorker.register(url);
+  } catch (err) {
+    // Chrome hiện từ chối Service Worker từ blob: — việc cài đặt app không phụ thuộc vào bước này
+    console.info("Không đăng ký được Service Worker:", err.message);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+window.addEventListener("beforeinstallprompt", e => {
+  e.preventDefault();
+  installPrompt = e;
+  installBtn.hidden = false;
+});
+window.addEventListener("appinstalled", () => {
+  installPrompt = null;
+  installBtn.hidden = true;
+  toast("Đã cài đặt ứng dụng.");
+});
+installBtn.onclick = async () => {
+  if (!installPrompt) return toast("Trên iPhone: bấm nút Chia sẻ của Safari → “Thêm vào MH chính”.", 7000);
+  const prompt = installPrompt;
+  installPrompt = null; // mỗi lời mời chỉ dùng được một lần
+  installBtn.hidden = true;
+  await prompt.prompt();
+};
+if (isIOS && !isStandalone) installBtn.hidden = false;
+
+setupManifest();
+registerServiceWorker();
 
 // ---------- Khởi động ----------
 // Giữ bố cục vừa vặn khi bàn phím ảo bật lên
