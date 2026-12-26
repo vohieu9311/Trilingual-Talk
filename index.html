@@ -115,6 +115,7 @@ try { const t = localStorage.getItem("tt_theme"); if (t === "light" || t === "da
   @keyframes spin { to { transform: rotate(360deg); } }
   .shimmer { height: 104px; border-radius: 24px; flex: none; animation: breathe 1.3s ease-in-out infinite alternate; }
   @keyframes breathe { from { opacity: .45; } }
+  .status { flex: none; text-align: center; font-size: 13px; color: var(--muted); }
   .error { padding: 16px; border-radius: 24px; color: var(--danger); line-height: 1.5; }
   .error button { display: block; margin-top: 10px; padding: 8px 16px; border-radius: 16px; font-weight: 600; color: var(--ink); }
 
@@ -306,7 +307,9 @@ const LANG_CODES = { VI: "vi", EN: "en", ID: "id" };
 const AUTO_TARGETS = { VI: ["ID"], ID: ["VI"], EN: ["VI", "ID"] };
 const KEY_STORE = "tt_api_key", HISTORY_STORE = "tt_history", AUTO_STORE = "tt_autospeak";
 const THEME_STORE = "tt_theme", MODE_STORE = "tt_mode", TONE_STORE = "tt_tone";
-const MAX_HISTORY = 100, AUDIO_TIMEOUT_MS = 25000;
+const MAX_HISTORY = 100, FAST_TIMEOUT_MS = 6000; // model nào chậm hơn mức này thì bỏ, sang model kế tiếp
+const SLOW_TIMEOUT_MS = 20000; // lượt vớt cho đoạn văn hoặc ghi âm dài
+const SWITCHING_TEXT = "Đang tối ưu kết nối...";
 const MAX_RECORD_MS = 60000, SILENCE_MS = 1800, NO_SPEECH_MS = 8000;
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -363,7 +366,7 @@ function loadHistory() {
       mode: m.mode === "proof" ? "proof" : "translate",
       text: m.text, source: m.source,
       variants: m.variants || { casual: { translations: m.translations } }, // dữ liệu bản cũ
-      pending: {}, errors: {},
+      pending: {}, errors: {}, switching: {},
     })).filter(m => Object.values(m.variants).every(v => m.mode === "proof" ? v.corrected : Array.isArray(v.translations)));
   } catch { return []; }
 }
@@ -472,6 +475,7 @@ function render() {
     box.appendChild(retry);
     result.appendChild(box);
   } else {
+    if (msg.switching[tone]) result.appendChild(el("p", "status", SWITCHING_TEXT));
     result.append(el("div", "shimmer glass"), el("div", "shimmer glass"));
     if (msg.mode === "proof") result.appendChild(el("div", "shimmer glass"));
   }
@@ -573,16 +577,20 @@ function responseSchema(forMode) {
   return { type: "OBJECT", properties, required: Object.keys(properties) };
 }
 
-const noThinkingParam = new Set(); // model không nhận thinkingConfig
+// Tắt "suy nghĩ" để trả lời nhanh; model không nhận tham số thì thử cách kế tiếp
+const THINKING_OPTIONS = [{ thinkingBudget: 0 }, { thinkingLevel: "minimal" }, null];
+const thinkingChoice = new Map(); // model -> vị trí cách đã được chấp nhận
 
 async function requestModel(model, req, timeout) {
   const generationConfig = { responseMimeType: "application/json", responseSchema: responseSchema(req.mode) };
-  if (!noThinkingParam.has(model)) generationConfig.thinkingConfig = { thinkingLevel: "minimal" };
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   try {
     for (;;) {
+      const choice = thinkingChoice.get(model) || 0;
+      if (THINKING_OPTIONS[choice]) generationConfig.thinkingConfig = THINKING_OPTIONS[choice];
+      else delete generationConfig.thinkingConfig;
       const res = await fetch(API_BASE + model + ":generateContent", {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-goog-api-key": getKey() },
@@ -597,14 +605,13 @@ async function requestModel(model, req, timeout) {
       if (res.ok) return parseResult(data, req);
       const detail = data.error?.message || "";
       if (res.status === 400 && /thinking/i.test(detail) && generationConfig.thinkingConfig) {
-        delete generationConfig.thinkingConfig;
-        noThinkingParam.add(model);
+        thinkingChoice.set(model, choice + 1);
         continue;
       }
       throw Object.assign(new Error(apiError(res.status, detail)), { status: res.status });
     }
   } catch (err) {
-    if (err.name === "AbortError") throw new Error("Quá thời gian chờ. Kiểm tra mạng rồi thử lại.");
+    if (err.name === "AbortError") throw Object.assign(new Error("Quá thời gian chờ. Kiểm tra mạng rồi thử lại."), { timeout: true });
     if (err instanceof TypeError) throw new Error("Không kết nối được tới Gemini. Kiểm tra Internet.");
     throw err;
   } finally {
@@ -612,30 +619,46 @@ async function requestModel(model, req, timeout) {
   }
 }
 
-const lastGood = new Map();
+const lastGood = new Map(); // danh sách -> model thành công gần nhất
 
-async function withFallback(req) {
-  const models = req.audio ? AUDIO_MODELS : TEXT_MODELS;
-  // Đoạn văn dài cần nhiều thời gian hơn
-  const timeout = req.audio ? AUDIO_TIMEOUT_MS : Math.min(30000, 8000 + req.text.length * 10);
+// Thử ngầm lần lượt mọi model; chỉ báo lỗi khi tất cả đều thất bại
+async function rotate(models, attempt, slowTimeout, onSwitch) {
   const start = lastGood.get(models) || 0;
+  const order = models.map((_, i) => (start + i) % models.length);
+  const timedOut = [];
   let bestError;
-  for (let i = 0; i < models.length; i++) {
-    const index = (start + i) % models.length;
+  const tryModel = async (index, timeout) => {
     try {
-      const out = await requestModel(models[index], req, timeout);
+      const out = await attempt(models[index], timeout);
       lastGood.set(models, index);
-      return out;
+      return { out };
     } catch (err) {
-      console.warn(models[index], err.message);
+      console.warn(models[index].name || models[index], err.message);
+      if (err.timeout) timedOut.push(index);
       if (!bestError || bestError.status === 404) bestError = err;
+      return null;
     }
+  };
+  for (const [i, index] of order.entries()) {
+    if (i) onSwitch();
+    const done = await tryModel(index, FAST_TIMEOUT_MS);
+    if (done) return done.out;
+  }
+  // Nội dung dài có thể cần hơn 6 giây: cho tối đa 2 model bị quá giờ thêm thời gian
+  for (const index of timedOut.slice(0, 2)) {
+    onSwitch();
+    const done = await tryModel(index, slowTimeout);
+    if (done) return done.out;
   }
   throw bestError;
 }
 
+function withFallback(req, onSwitch) {
+  return rotate(req.audio ? AUDIO_MODELS : TEXT_MODELS, (model, timeout) => requestModel(model, req, timeout), SLOW_TIMEOUT_MS, onSwitch);
+}
+
 function submit(input) {
-  const msg = { mode, text: "", ...input, variants: {}, pending: {}, errors: {} };
+  const msg = { mode, text: "", ...input, variants: {}, pending: {}, errors: {}, switching: {} };
   messages.push(msg);
   views[msg.mode] = msg;
   process(msg, tone);
@@ -645,12 +668,17 @@ function submit(input) {
 async function process(msg, wantedTone) {
   if (msg.pending[wantedTone]) return;
   msg.pending[wantedTone] = true;
+  let switching = false;
   delete msg.errors[wantedTone];
   const shown = () => views[mode] === msg && tone === wantedTone;
   if (views[mode] === msg) render();
   let ok = false;
   try {
-    const out = await withFallback(buildRequest(msg, wantedTone));
+    const out = await withFallback(buildRequest(msg, wantedTone), () => {
+      if (switching) return;
+      switching = msg.switching[wantedTone] = true;
+      if (shown()) render();
+    });
     if (!messages.includes(msg)) return; // lịch sử đã bị xóa trong lúc chờ
     if (out.silent) {
       if (isDone(msg)) return;
@@ -673,6 +701,7 @@ async function process(msg, wantedTone) {
     msg.errors[wantedTone] = err.message;
   } finally {
     delete msg.pending[wantedTone];
+    delete msg.switching[wantedTone];
   }
   if (!messages.includes(msg) || !shown()) return;
   render();
@@ -764,7 +793,7 @@ const TTS_MODELS = [
 ];
 const TTS_VOICE = "Aoede"; // đổi thành "Puck" nếu muốn giọng khác
 const TTS_PROMPT = "Hãy đọc to và truyền cảm nguyên văn câu sau bằng đúng ngôn ngữ bản xứ của nó, tuyệt đối không thêm bớt từ nào: ";
-const TTS_TIMEOUT_MS = 45000, MAX_AUDIO_CACHE = 60;
+const TTS_SLOW_TIMEOUT_MS = 45000, MAX_AUDIO_CACHE = 60;
 
 const AudioCtx = window.AudioContext || window.webkitAudioContext;
 let audioCtx = null;
@@ -805,9 +834,9 @@ async function decodeAudio(data, mimeType) {
   return new Promise((resolve, reject) => audioCtx.decodeAudioData(bytes.buffer, resolve, reject));
 }
 
-async function requestSpeech(model, text) {
+async function requestSpeech(model, text, timeout) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TTS_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeout);
   try {
     const res = await fetch(API_BASE + model.name + ":generateContent", {
       method: "POST",
@@ -830,7 +859,7 @@ async function requestSpeech(model, text) {
     for (const part of parts) buffers.push(await decodeAudio(part.data, part.mimeType || ""));
     return joinBuffers(buffers);
   } catch (err) {
-    if (err.name === "AbortError") throw new Error("Tạo giọng đọc quá lâu. Hãy thử lại.");
+    if (err.name === "AbortError") throw Object.assign(new Error("Tạo giọng đọc quá lâu. Hãy thử lại."), { timeout: true });
     if (err instanceof TypeError) throw new Error("Không kết nối được tới Gemini. Kiểm tra Internet.");
     throw err;
   } finally {
@@ -849,20 +878,13 @@ function joinBuffers(buffers) {
 }
 
 async function generateSpeech(text) {
-  const start = ttsIndex;
-  let bestError;
-  for (let i = 0; i < TTS_MODELS.length; i++) {
-    const index = (start + i) % TTS_MODELS.length;
-    try {
-      const buffer = await requestSpeech(TTS_MODELS[index], text);
-      ttsIndex = index;
-      return buffer;
-    } catch (err) {
-      console.warn(TTS_MODELS[index].name, err.message);
-      if (!bestError || bestError.status === 404) bestError = err;
-    }
+  let switched = false;
+  try {
+    return await rotate(TTS_MODELS, (model, timeout) => requestSpeech(model, text, timeout), TTS_SLOW_TIMEOUT_MS,
+      () => { switched = true; toast(SWITCHING_TEXT, 60000); });
+  } finally {
+    if (switched && $("#toast").textContent === SWITCHING_TEXT) $("#toast").hidden = true;
   }
-  throw bestError;
 }
 
 function getSpeech(text, lang) {
