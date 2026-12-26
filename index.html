@@ -172,6 +172,11 @@ try { const t = localStorage.getItem("tt_theme"); if (t === "light" || t === "da
   .btn.primary { background: var(--accent); color: #fff; }
   #settings p { font-size: 13px; color: var(--muted); line-height: 1.6; margin-top: 10px; }
   #settings a { color: var(--link); }
+  .btn.block { width: 100%; margin-top: 16px; }
+  #settings p.report { white-space: pre-line; color: var(--ink); overflow-wrap: anywhere; }
+  #logBox { margin-top: 14px; font-size: 14px; }
+  #logBox summary { cursor: pointer; font-weight: 600; padding: 6px 0; }
+  #errorLog { max-height: 200px; overflow: auto; margin: 6px 0 10px; padding: 10px; border-radius: 16px; background: var(--field); font: 12px/1.5 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
   .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
   #history { margin: 0 0 0 auto; height: 100%; max-height: 100%; width: min(88vw, 400px); border-radius: 24px 0 0 24px; padding: 0; }
   #history[open] { display: flex; flex-direction: column; animation: slide .25s ease-out; }
@@ -276,6 +281,14 @@ try { const t = localStorage.getItem("tt_theme"); if (t === "light" || t === "da
   </div>
   <p>Chưa có key? <a href="https://aistudio.google.com/app/apikey" target="_blank" rel="noopener noreferrer">Lấy key tại Google AI Studio ↗</a></p>
   <p>Key chỉ lưu trên thiết bị này. Chữ bạn gõ và âm thanh bạn thu được gửi tới Google để dịch.</p>
+  <button type="button" class="btn glass block" id="checkBtn">🔍 Kiểm tra model</button>
+  <div id="modelReport" aria-live="polite"></div>
+  <details id="logBox">
+    <summary>Nhật ký lỗi</summary>
+    <pre id="errorLog"></pre>
+    <button type="button" class="btn glass" id="copyLogBtn">Sao chép</button>
+    <button type="button" class="btn glass" id="clearLogBtn">Xóa nhật ký</button>
+  </details>
   <div class="actions">
     <button type="button" class="btn glass" data-close>Đóng</button>
     <button type="button" class="btn primary" id="saveBtn">Lưu cài đặt</button>
@@ -577,39 +590,26 @@ function responseSchema(forMode) {
   return { type: "OBJECT", properties, required: Object.keys(properties) };
 }
 
-// Tắt "suy nghĩ" để trả lời nhanh; model không nhận tham số thì thử cách kế tiếp
-const THINKING_OPTIONS = [{ thinkingBudget: 0 }, { thinkingLevel: "minimal" }, null];
-const thinkingChoice = new Map(); // model -> vị trí cách đã được chấp nhận
-
 async function requestModel(model, req, timeout) {
   const generationConfig = { responseMimeType: "application/json", responseSchema: responseSchema(req.mode) };
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   try {
-    for (;;) {
-      const choice = thinkingChoice.get(model) || 0;
-      if (THINKING_OPTIONS[choice]) generationConfig.thinkingConfig = THINKING_OPTIONS[choice];
-      else delete generationConfig.thinkingConfig;
-      const res = await fetch(API_BASE + model + ":generateContent", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-goog-api-key": getKey() },
-        signal: controller.signal,
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: [MODE_RULES[req.mode], TONE_RULES[req.tone], COMMON_RULES].join("\n") }] },
-          contents: [{ role: "user", parts: req.parts }],
-          generationConfig,
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok) return parseResult(data, req);
-      const detail = data.error?.message || "";
-      if (res.status === 400 && /thinking/i.test(detail) && generationConfig.thinkingConfig) {
-        thinkingChoice.set(model, choice + 1);
-        continue;
-      }
-      throw Object.assign(new Error(apiError(res.status, detail)), { status: res.status });
-    }
+    const res = await fetch(API_BASE + model + ":generateContent", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": getKey() },
+      signal: controller.signal,
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: [MODE_RULES[req.mode], TONE_RULES[req.tone], COMMON_RULES].join("\n") }] },
+        contents: [{ role: "user", parts: req.parts }],
+        generationConfig,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) return parseResult(data, req);
+    // Mọi mã lỗi (400, 404, 429, 500, 503...) đều được rotate() chuyển sang model dự phòng
+    throw Object.assign(new Error(apiError(res.status, data.error?.message || "")), { status: res.status, detail: data.error?.message });
   } catch (err) {
     if (err.name === "AbortError") throw Object.assign(new Error("Quá thời gian chờ. Kiểm tra mạng rồi thử lại."), { timeout: true });
     if (err instanceof TypeError) throw new Error("Không kết nối được tới Gemini. Kiểm tra Internet.");
@@ -619,42 +619,154 @@ async function requestModel(model, req, timeout) {
   }
 }
 
-const lastGood = new Map(); // danh sách -> model thành công gần nhất
+// ---------- Sức khỏe model: nhớ model tốt, tạm bỏ qua model vừa lỗi, ghi nhật ký ----------
+const HEALTH_STORE = "tt_health", AVAILABLE_STORE = "tt_available";
+const MAX_LOG = 30;
+// Thời gian tạm bỏ qua theo loại lỗi (phút). Mất mạng hay sai key thì không phạt model.
+const COOLDOWN_MINUTES = { 400: 5, 404: 30, 429: 2, 500: 1, 502: 1, 503: 1, 504: 1, timeout: 1 };
+
+function readJson(key) {
+  try { return JSON.parse(store.get(key)) || null; } catch { return null; }
+}
+const health = { good: {}, cool: {}, log: [], ...readJson(HEALTH_STORE) };
+const saveHealth = () => store.set(HEALTH_STORE, JSON.stringify(health));
+let available = readJson(AVAILABLE_STORE); // { key: mã băm, names: [] }
+
+const nameOf = model => model.name || model;
+// Mã băm ngắn để biết danh sách model thuộc key nào, không lưu key lần nữa
+const fingerprint = text => [...text].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7);
+
+function usableModels(models) {
+  if (!available || available.key !== fingerprint(getKey())) return models;
+  const found = models.filter(m => available.names.includes(nameOf(m)));
+  return found.length ? found : models; // không khớp model nào thì vẫn thử cả danh sách
+}
+
+// Model thành công gần nhất đứng đầu; model đang bị phạt xuống cuối (chỉ dùng khi hết cách)
+function orderModels(id, models) {
+  const list = usableModels(models);
+  const start = Math.max(0, list.findIndex(m => nameOf(m) === health.good[id]));
+  const rotated = [...list.slice(start), ...list.slice(0, start)];
+  const cooling = m => (health.cool[id + "|" + nameOf(m)] || 0) > Date.now();
+  return [...rotated.filter(m => !cooling(m)), ...rotated.filter(cooling)];
+}
+
+function recordFailure(id, name, err, ms) {
+  const badKey = err.status === 401 || err.status === 403 || /api.?key/i.test(err.detail || "");
+  const minutes = badKey ? 0 : COOLDOWN_MINUTES[err.timeout ? "timeout" : err.status] || 0;
+  if (minutes) health.cool[id + "|" + name] = Date.now() + minutes * 60000;
+  const key = getKey();
+  let detail = err.detail || err.message;
+  if (key) detail = detail.split(key).join("***"); // không bao giờ ghi key vào nhật ký
+  health.log.unshift({ at: Date.now(), id, name, status: err.timeout ? "Quá giờ" : err.status || "Lỗi", detail: detail.slice(0, 300), ms });
+  health.log.length = Math.min(health.log.length, MAX_LOG);
+  saveHealth();
+}
 
 // Thử ngầm lần lượt mọi model; chỉ báo lỗi khi tất cả đều thất bại
-async function rotate(models, attempt, slowTimeout, onSwitch) {
-  const start = lastGood.get(models) || 0;
-  const order = models.map((_, i) => (start + i) % models.length);
+async function rotate(id, models, attempt, slowTimeout, onSwitch) {
   const timedOut = [];
   let bestError;
-  const tryModel = async (index, timeout) => {
+  const tryModel = async (model, timeout) => {
+    const name = nameOf(model), started = Date.now();
     try {
-      const out = await attempt(models[index], timeout);
-      lastGood.set(models, index);
+      const out = await attempt(model, timeout);
+      health.good[id] = name;
+      delete health.cool[id + "|" + name];
+      saveHealth();
       return { out };
     } catch (err) {
-      console.warn(models[index].name || models[index], err.message);
-      if (err.timeout) timedOut.push(index);
+      console.warn(name, err.message);
+      recordFailure(id, name, err, Date.now() - started);
+      if (err.timeout) timedOut.push(model);
       if (!bestError || bestError.status === 404) bestError = err;
       return null;
     }
   };
-  for (const [i, index] of order.entries()) {
+  for (const [i, model] of orderModels(id, models).entries()) {
     if (i) onSwitch();
-    const done = await tryModel(index, FAST_TIMEOUT_MS);
+    const done = await tryModel(model, FAST_TIMEOUT_MS);
     if (done) return done.out;
   }
   // Nội dung dài có thể cần hơn 6 giây: cho tối đa 2 model bị quá giờ thêm thời gian
-  for (const index of timedOut.slice(0, 2)) {
+  for (const model of timedOut.slice(0, 2)) {
     onSwitch();
-    const done = await tryModel(index, slowTimeout);
+    const done = await tryModel(model, slowTimeout);
     if (done) return done.out;
   }
   throw bestError;
 }
 
+// ---------- Kiểm tra model & nhật ký lỗi (trong Cài đặt) ----------
+async function fetchModelNames(key) {
+  const names = [];
+  let pageToken = "";
+  do {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    try {
+      const res = await fetch(API_BASE.slice(0, -1) + "?pageSize=1000" + (pageToken && "&pageToken=" + encodeURIComponent(pageToken)),
+        { headers: { "x-goog-api-key": key }, signal: controller.signal });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(apiError(res.status, data.error?.message || ""));
+      for (const m of data.models || []) {
+        if (m.supportedGenerationMethods?.includes("generateContent")) names.push(m.name.replace("models/", ""));
+      }
+      pageToken = data.nextPageToken || "";
+    } finally {
+      clearTimeout(timer);
+    }
+  } while (pageToken);
+  return names;
+}
+
+function showModelReport(names) {
+  const box = $("#modelReport");
+  box.textContent = "";
+  const groups = [["Dịch chữ", TEXT_MODELS], ["Nghe giọng nói", AUDIO_MODELS], ["Đọc to", TTS_MODELS]];
+  for (const [title, models] of groups) {
+    const lines = models.map(m => `${names.includes(nameOf(m)) ? "✅" : "❌"} ${nameOf(m)}`);
+    const none = models.every(m => !names.includes(nameOf(m)));
+    box.appendChild(el("p", "report", `${title}\n${lines.join("\n")}${none ? "\n⚠️ Không model nào có trong key này, app vẫn thử cả danh sách." : ""}`));
+  }
+}
+
+$("#checkBtn").onclick = async () => {
+  const key = keyInput.value.trim();
+  if (!key || /[^\x21-\x7E]/.test(key)) return toast("Hãy nhập API Key hợp lệ trước.");
+  const btn = $("#checkBtn");
+  btn.disabled = true;
+  btn.textContent = "Đang kiểm tra…";
+  try {
+    const names = await fetchModelNames(key);
+    available = { key: fingerprint(key), names };
+    store.set(AVAILABLE_STORE, JSON.stringify(available));
+    showModelReport(names);
+  } catch (err) {
+    toast(err.name === "AbortError" || err instanceof TypeError ? "Không kết nối được tới Gemini. Kiểm tra Internet." : err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "🔍 Kiểm tra model";
+  }
+};
+
+const logText = () => health.log.map(e =>
+  `${new Date(e.at).toLocaleTimeString("vi-VN")} · ${{ text: "Dịch", audio: "Nghe", tts: "Đọc" }[e.id]} · ${e.name} · ${e.status} · ${(e.ms / 1000).toFixed(1)}s\n${e.detail}`
+).join("\n\n");
+function renderLog() {
+  $("#errorLog").textContent = logText() || "Chưa có lỗi nào.";
+}
+$("#logBox").addEventListener("toggle", renderLog);
+$("#copyLogBtn").onclick = () => health.log.length ? copyText(logText()) : toast("Chưa có lỗi nào.", 2000);
+$("#clearLogBtn").onclick = () => {
+  health.log = [];
+  health.cool = {}; // xóa nhật ký thì cũng cho mọi model thử lại
+  saveHealth();
+  renderLog();
+};
+
 function withFallback(req, onSwitch) {
-  return rotate(req.audio ? AUDIO_MODELS : TEXT_MODELS, (model, timeout) => requestModel(model, req, timeout), SLOW_TIMEOUT_MS, onSwitch);
+  return rotate(req.audio ? "audio" : "text", req.audio ? AUDIO_MODELS : TEXT_MODELS, (model, timeout) => requestModel(model, req, timeout), SLOW_TIMEOUT_MS, onSwitch);
 }
 
 function submit(input) {
@@ -851,7 +963,7 @@ async function requestSpeech(model, text, timeout) {
       }),
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw Object.assign(new Error(apiError(res.status, data.error?.message || "")), { status: res.status });
+    if (!res.ok) throw Object.assign(new Error(apiError(res.status, data.error?.message || "")), { status: res.status, detail: data.error?.message });
 
     const parts = (data.candidates?.[0]?.content?.parts || []).map(p => p.inlineData).filter(d => d?.data);
     if (!parts.length) throw new Error("Gemini không trả về âm thanh.");
@@ -880,7 +992,7 @@ function joinBuffers(buffers) {
 async function generateSpeech(text) {
   let switched = false;
   try {
-    return await rotate(TTS_MODELS, (model, timeout) => requestSpeech(model, text, timeout), TTS_SLOW_TIMEOUT_MS,
+    return await rotate("tts", TTS_MODELS, (model, timeout) => requestSpeech(model, text, timeout), TTS_SLOW_TIMEOUT_MS,
       () => { switched = true; toast(SWITCHING_TEXT, 60000); });
   } finally {
     if (switched && $("#toast").textContent === SWITCHING_TEXT) $("#toast").hidden = true;
@@ -1142,6 +1254,8 @@ function openSettings() {
   if (settings.open) return;
   stopRecording(true);
   keyInput.value = getKey();
+  $("#modelReport").textContent = "";
+  renderLog();
   settings.showModal();
 }
 $("#settingsBtn").onclick = openSettings;
@@ -1150,7 +1264,9 @@ $("#saveBtn").onclick = () => {
   if (!key) return toast("Vui lòng nhập API Key.");
   if (/[^\x21-\x7E]/.test(key)) return toast("API Key chứa ký tự lạ hoặc khoảng trắng. Hãy sao chép lại.");
   memoryKey = key;
-  lastGood.clear();
+  health.good = {};
+  health.cool = {};
+  saveHealth();
   const saved = store.set(KEY_STORE, key);
   settings.close();
   toast(saved ? "Đã lưu cài đặt." : "Trình duyệt chặn lưu trữ: key chỉ dùng được cho đến khi đóng trang.");
