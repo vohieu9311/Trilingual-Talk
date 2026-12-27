@@ -342,8 +342,10 @@ try { const t = localStorage.getItem("tt_theme"); if (t === "light" || t === "da
 
 // ---------- Cấu hình ----------
 // Model nào lỗi (bất kỳ lỗi gì) thì thử ngay model tiếp theo trong danh sách.
-const TEXT_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen", "gemini-3.7-flash"];
-const AUDIO_MODELS = ["gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-3.7-flash"];
+// Gói miễn phí: 3.5 Flash-Lite có 500 lượt/ngày, các model còn lại chỉ 20 -> luôn gọi Lite trước
+const PRIMARY_MODEL = "gemini-3.5-flash-lite", PRIMARY_RETRY_MS = 800;
+const TEXT_MODELS = [PRIMARY_MODEL, "gemini-3.6-flash", "gemini-helium", "gemini-3.8-flash", "gemini-3.7-flash", "gemini-4-hydrogen"];
+const AUDIO_MODELS = [PRIMARY_MODEL, "gemini-3.6-flash", "gemini-helium", "gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.7-flash", "gemini-4-hydrogen"];
 const API_BASE = "https://generativelanguage.googleapis.com/v1beta/models/";
 
 const TONE_NAMES = { casual: "Thân mật", formal: "Công việc" };
@@ -646,6 +648,18 @@ function apiError(status, detail) {
   return `Lỗi ${status}: ${detail || "không rõ nguyên nhân"}`;
 }
 
+// Lỗi 429: Google cho biết hết hạn mức nào và nên đợi bao lâu
+function quotaInfo(error) {
+  const details = error?.details || [];
+  const violations = details.flatMap(d => d.violations || []);
+  const delay = details.map(d => d.retryDelay).find(Boolean);
+  return {
+    daily: violations.some(v => /PerDay/i.test(v.quotaId || "")),
+    retrySeconds: parseFloat(delay) || 0,
+    text: violations.map(v => `${v.quotaId || "?"} (giới hạn ${v.quotaValue ?? "?"})`).join(", "),
+  };
+}
+
 const normalizeLang = value => {
   const v = String(value || "").trim().toUpperCase();
   return v in LANG_NAMES ? v : null;
@@ -750,7 +764,7 @@ async function requestModel(model, req, timeout) {
     const data = await res.json().catch(() => ({}));
     if (res.ok) return parseResult(data, req);
     // Mọi mã lỗi (400, 404, 429, 500, 503...) đều được rotate() chuyển sang model dự phòng
-    throw Object.assign(new Error(apiError(res.status, data.error?.message || "")), { status: res.status, detail: data.error?.message });
+    throw Object.assign(new Error(apiError(res.status, data.error?.message || "")), { status: res.status, detail: data.error?.message, quota: quotaInfo(data.error) });
   } catch (err) {
     if (err.name === "AbortError") throw Object.assign(new Error("Quá thời gian chờ. Kiểm tra mạng rồi thử lại."), { timeout: true });
     if (err instanceof TypeError) throw new Error("Không kết nối được tới Gemini. Kiểm tra Internet.");
@@ -764,12 +778,13 @@ async function requestModel(model, req, timeout) {
 const HEALTH_STORE = "tt_health", AVAILABLE_STORE = "tt_available";
 const MAX_LOG = 30;
 // Thời gian tạm bỏ qua theo loại lỗi (phút). Mất mạng hay sai key thì không phạt model.
-const COOLDOWN_MINUTES = { 400: 5, 404: 30, 429: 2, 500: 1, 502: 1, 503: 1, 504: 1, timeout: 1 };
+const COOLDOWN_MINUTES = { 400: 5, 404: 30, 429: 2, 500: 1, 502: 1, 503: 1, 504: 1, timeout: 5 };
+const DAILY_QUOTA_MINUTES = 60; // hết hạn mức ngày: lâu mới thử lại
 
 function readJson(key) {
   try { return JSON.parse(store.get(key)) || null; } catch { return null; }
 }
-const health = { good: {}, cool: {}, log: [], ...readJson(HEALTH_STORE) };
+const health = { cool: {}, log: [], ...readJson(HEALTH_STORE) };
 const saveHealth = () => store.set(HEALTH_STORE, JSON.stringify(health));
 let available = readJson(AVAILABLE_STORE); // { key: mã băm, names: [] }
 
@@ -783,23 +798,24 @@ function usableModels(models) {
   return found.length ? found : models; // không khớp model nào thì vẫn thử cả danh sách
 }
 
-// Model thành công gần nhất đứng đầu; model đang bị phạt xuống cuối (chỉ dùng khi hết cách)
+// Giữ thứ tự ưu tiên; model đang bị phạt xuống cuối (chỉ dùng khi hết cách)
 function orderModels(id, models) {
   const list = usableModels(models);
-  const start = Math.max(0, list.findIndex(m => nameOf(m) === health.good[id]));
-  const rotated = [...list.slice(start), ...list.slice(0, start)];
   const cooling = m => (health.cool[id + "|" + nameOf(m)] || 0) > Date.now();
-  return [...rotated.filter(m => !cooling(m)), ...rotated.filter(cooling)];
+  return [...list.filter(m => !cooling(m)), ...list.filter(cooling)];
 }
 
 function recordFailure(id, name, err, ms) {
   const badKey = err.status === 401 || err.status === 403 || /api.?key/i.test(err.detail || "");
-  const minutes = badKey ? 0 : COOLDOWN_MINUTES[err.timeout ? "timeout" : err.status] || 0;
+  let minutes = badKey ? 0 : COOLDOWN_MINUTES[err.timeout ? "timeout" : err.status] || 0;
+  if (name === PRIMARY_MODEL && err.timeout) minutes = 1; // model chính: sớm cho thử lại
+  if (err.quota?.daily) minutes = DAILY_QUOTA_MINUTES;
+  else if (err.quota?.retrySeconds) minutes = err.quota.retrySeconds / 60;
   if (minutes) health.cool[id + "|" + name] = Date.now() + minutes * 60000;
   const key = getKey();
-  let detail = err.detail || err.message;
+  let detail = (err.quota?.text ? "Hạn mức: " + err.quota.text + "\n" : "") + (err.detail || err.message);
   if (key) detail = detail.split(key).join("***"); // không bao giờ ghi key vào nhật ký
-  health.log.unshift({ at: Date.now(), id, name, status: err.timeout ? "Quá giờ" : err.status || "Lỗi", detail: detail.slice(0, 300), ms });
+  health.log.unshift({ at: Date.now(), id, name, status: err.timeout ? "Quá giờ" : err.status || "Lỗi", detail: detail.slice(0, 600), ms });
   health.log.length = Math.min(health.log.length, MAX_LOG);
   saveHealth();
 }
@@ -807,18 +823,18 @@ function recordFailure(id, name, err, ms) {
 // Thử ngầm lần lượt mọi model; chỉ báo lỗi khi tất cả đều thất bại
 async function rotate(id, models, attempt, slowTimeout, onSwitch) {
   const timedOut = [];
-  let bestError;
+  let bestError, lastStatus;
   const tryModel = async (model, timeout) => {
     const name = nameOf(model), started = Date.now();
     try {
       const out = await attempt(model, timeout);
-      health.good[id] = name;
       delete health.cool[id + "|" + name];
       saveHealth();
       return { out };
     } catch (err) {
       console.warn(name, err.message);
       recordFailure(id, name, err, Date.now() - started);
+      lastStatus = err.status;
       if (err.timeout) timedOut.push(model);
       if (!bestError || bestError.status === 404) bestError = err;
       return null;
@@ -826,11 +842,16 @@ async function rotate(id, models, attempt, slowTimeout, onSwitch) {
   };
   for (const [i, model] of orderModels(id, models).entries()) {
     if (i) onSwitch();
-    const done = await tryModel(model, FAST_TIMEOUT_MS);
+    let done = await tryModel(model, FAST_TIMEOUT_MS);
+    if (!done && nameOf(model) === PRIMARY_MODEL && lastStatus === 503) {
+      onSwitch();
+      await new Promise(resolve => setTimeout(resolve, PRIMARY_RETRY_MS));
+      done = await tryModel(model, FAST_TIMEOUT_MS);
+    }
     if (done) return done.out;
   }
   // Nội dung dài có thể cần hơn 6 giây: cho tối đa 2 model bị quá giờ thêm thời gian
-  for (const model of timedOut.slice(0, 2)) {
+  for (const model of slowTimeout ? timedOut.slice(0, 2) : []) {
     onSwitch();
     const done = await tryModel(model, slowTimeout);
     if (done) return done.out;
@@ -892,7 +913,7 @@ $("#checkBtn").onclick = async () => {
 };
 
 const logText = () => health.log.map(e =>
-  `${new Date(e.at).toLocaleTimeString("vi-VN")} · ${{ text: "Dịch", audio: "Nghe", tts: "Đọc" }[e.id]} · ${e.name} · ${e.status} · ${(e.ms / 1000).toFixed(1)}s\n${e.detail}`
+  `${new Date(e.at).toLocaleTimeString("vi-VN")} · ${{ text: "Dịch", audio: "Nghe", tts: "Đọc", extra: "Gợi ý" }[e.id]} · ${e.name} · ${e.status} · ${(e.ms / 1000).toFixed(1)}s\n${e.detail}`
 ).join("\n\n");
 function renderLog() {
   $("#errorLog").textContent = logText() || "Chưa có lỗi nào.";
@@ -910,7 +931,8 @@ $("#clearLogBtn").onclick = () => {
 };
 
 function withFallback(req, onSwitch) {
-  return rotate(req.audio ? "audio" : "text", req.audio ? AUDIO_MODELS : TEXT_MODELS, (model, timeout) => requestModel(model, req, timeout), SLOW_TIMEOUT_MS, onSwitch);
+  return rotate(req.audio ? "audio" : "text", req.audio ? AUDIO_MODELS : TEXT_MODELS, (model, timeout) => requestModel(model, req, timeout),
+    req.audio || req.text.length > 300 ? SLOW_TIMEOUT_MS : 0, onSwitch);
 }
 
 function submit(input) {
@@ -960,24 +982,26 @@ async function process(msg, wantedTone) {
     delete msg.switching[wantedTone];
   }
   if (!messages.includes(msg)) return;
-  if (!shown()) { if (ok && msg.mode === "translate") fetchExtras(msg, wantedTone); return; }
-  const needsExtras = ok && msg.mode === "translate";
-  if (needsExtras) fetchExtras(msg, wantedTone); // đặt cờ "đang tải" ngay, không chờ
+  if (!shown()) return;
   render();
   if (ok && autoSpeak) readAloud(msg, wantedTone);
 }
 
-// Giai đoạn 2: chạy ngầm, lỗi thì bỏ qua êm, không báo gì; thử tối đa 2 model để đỡ tốn lượt
+// Giai đoạn 2: chỉ chạy khi bấm nút 💡 (để tiết kiệm hạn mức); thử tối đa 2 model
 async function fetchExtras(msg, key) {
   const data = msg.variants[key];
   if (msg.extra[key] || data.replies) return;
   msg.extra[key] = true;
+  const refresh = () => {
+    // Chỉ thay phần bên dưới, không vẽ lại cả khung để giọng đang đọc không bị ngắt
+    if (views[mode] === msg && variantKey(msg) === key) result.querySelector(".extras")?.replaceWith(extrasBox(msg, key));
+  };
+  refresh();
   const req = buildExtraRequest(msg, key);
   for (const model of orderModels("extra", TEXT_MODELS).slice(0, 2)) {
     const started = Date.now();
     try {
       const out = await requestModel(model, req, FAST_TIMEOUT_MS);
-      health.good.extra = model;
       Object.assign(data, out, { replyLang: req.replyLang });
       break;
     } catch (err) {
@@ -988,14 +1012,23 @@ async function fetchExtras(msg, key) {
   delete msg.extra[key];
   if (!messages.includes(msg)) return;
   saveHistory();
-  // Chỉ thay phần bên dưới, không vẽ lại cả khung để giọng đang đọc không bị ngắt
-  if (views[mode] === msg && variantKey(msg) === key) result.querySelector(".extras")?.replaceWith(extrasBox(msg, key));
+  if (!data.replies) toast("Chưa lấy được gợi ý. Thử lại sau ít phút.");
+  refresh();
 }
 
 function extrasBox(msg, key) {
   const data = msg.variants[key];
   const box = el("div", "extras");
   if (msg.extra[key]) box.append(el("div", "shimmer small glass"), el("div", "shimmer small glass"));
+  if (!data.replies) {
+    if (msg.extra[key]) return box;
+    const btn = el("button", "tldr glass", "💡 Gợi ý & góc văn hóa");
+    btn.type = "button";
+    btn.onclick = () => fetchExtras(msg, key);
+    box.appendChild(btn);
+    return box;
+  }
+  if (!data.note && !data.replies.length) box.appendChild(el("p", "status", "Câu này không có gợi ý hay ghi chú văn hóa."));
   if (data.note) box.appendChild(culturalNote(data.note));
   if (data.replies?.length) box.appendChild(smartReplies(msg, data));
   return box;
@@ -1165,7 +1198,7 @@ async function requestSpeech(model, text, timeout) {
       }),
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw Object.assign(new Error(apiError(res.status, data.error?.message || "")), { status: res.status, detail: data.error?.message });
+    if (!res.ok) throw Object.assign(new Error(apiError(res.status, data.error?.message || "")), { status: res.status, detail: data.error?.message, quota: quotaInfo(data.error) });
 
     const parts = (data.candidates?.[0]?.content?.parts || []).map(p => p.inlineData).filter(d => d?.data);
     if (!parts.length) throw new Error("Gemini không trả về âm thanh.");
@@ -1468,7 +1501,6 @@ $("#saveBtn").onclick = () => {
   if (!key) return toast("Vui lòng nhập API Key.");
   if (/[^\x21-\x7E]/.test(key)) return toast("API Key chứa ký tự lạ hoặc khoảng trắng. Hãy sao chép lại.");
   memoryKey = key;
-  health.good = {};
   health.cool = {};
   saveHealth();
   const saved = store.set(KEY_STORE, key);
